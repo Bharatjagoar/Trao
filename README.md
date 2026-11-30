@@ -4,376 +4,312 @@ Turns a job description + a company URL into a structured, editable interview
 preparation kit: a company brief, a role breakdown, a categorised question
 bank, flashcards, and a day-by-day study schedule.
 
+Under the hood it's an agentic RAG pipeline: a **LangGraph** workflow whose
+research agent gathers sources through an **MCP** server, indexes them into a
+per-kit vector store, and grounds every generation step in retrieved passages.
+
 ## Live deployment
 
 - **App**: http://140.245.244.19:8080/
-- **API docs (Swagger UI)**: http://140.245.244.19:8080/api/docs/
+- **API docs (Swagger UI)**: http://140.245.244.19:8080/api/docs
 - **OpenAPI spec (JSON)**: http://140.245.244.19:8080/api/docs.json
 
 ## Tech stack
 
 | Layer | Choice |
 |---|---|
-| Frontend | Next.js 16 (App Router) + Tailwind CSS 4, JavaScript |
-| Backend | Node.js + Express, JavaScript |
-| Database | MongoDB (Mongoose) |
-| LLM | Groq (`openai/gpt-oss-120b`), orchestrated with LangChain (`@langchain/core`, `@langchain/groq`) |
+| Frontend | Next.js 16 (App Router) + Tailwind CSS 4 |
+| Backend | Python 3.12, FastAPI, Uvicorn |
+| Orchestration | LangGraph (`StateGraph`, parallel branches, conditional edges, a tool-calling subgraph) |
+| LLM | Groq (`openai/gpt-oss-120b`) via LangChain (`langchain-groq`), schema-enforced structured output |
+| Tools | MCP server (`mcp` / FastMCP) consumed through `langchain-mcp-adapters` |
+| RAG | Gemini `gemini-embedding-001` (768-d), `RecursiveCharacterTextSplitter`, a custom LangChain `VectorStore` persisted in MongoDB |
 | Search | Tavily (public interview-discussion search) |
-| Scraping | `fetch` + `cheerio`, hand-rolled crawler and robots.txt parser |
-| Auth | Session cookie signed with a JWT, `bcryptjs` for password hashing |
-| Tests | Vitest |
-| API docs | Swagger UI / OpenAPI 3, generated from JSDoc annotations on the routes |
+| Database | MongoDB (PyMongo async client) |
+| Auth | JWT in an httpOnly cookie, bcrypt password hashes |
+| Tests | pytest (unit, graph, agent, MCP and route tests) |
 
-This matches the brief's preferred stack, so no substitution needed. LLM
-provider: **Groq**, for its fast inference and free tier, with
-**`openai/gpt-oss-120b`** as the default model (override with `GROQ_MODEL`).
-It supports schema-enforced JSON output, which LangChain's
-`withStructuredOutput` uses to bind each step to a zod schema. The trade-off
-is a tight free-tier budget of 8,000 tokens per minute, so a kit generation
-spends part of its time waiting for that window (see Rate limits below).
+## Architecture
 
-## LangChain workflows
+```
+apps/web ── fetch (credentials: include) ──▶ apps/api-py (FastAPI)
+                                                 │
+                     routes: auth, kits, builder, regenerate, practice, retrieval
+                                                 │
+                                  pipeline/graph.py  (LangGraph StateGraph)
+                                                 │
+   ┌──────────────────────┬──────────────────────┼─────────────────────┬────────────────────┐
+agents/research.py     rag/                  llm/prompts/          scheduling/         schema/
+(tool-calling agent)   (chunk, embed,        (one structured       (coverage check,    (kit contract +
+       │                store, retrieve)      chain per step)       day allocator)      cross-ref checks)
+       ▼
+mcp_server.py ── crawl_company_site · search_interview_discussion · fetch_page
+       │
+security/ (SSRF guard, safe fetch, robots.txt) + retrieval/ (crawler, Tavily)
+```
 
-- **One chain per LLM step** (`llm/client.js#createStructuredChain`):
-  `ChatPromptTemplate → ChatGroq → structured output (zod)`. The chains are
-  requirement extraction, company brief, flashcards, and a separate question
-  chain per category (technical, behavioural, system-design, company-fit).
-- **One pipeline** (`pipeline/orchestrator.js`): a `RunnableSequence` of
-  named steps (extract → research → brief → questions → coverage →
-  flashcards → assemble), each receiving the accumulated state. Control flow
-  is fixed in code; there are no agents.
+The HTTP API and the batch CLI run the same graph; there is no second
+implementation.
 
-Search provider: **Tavily** was chosen because it's built for LLM pipelines
-(returns clean, pre-summarized results rather than raw SERPs) and has a
-1,000-query/month free tier with no card required.
+## The generation graph
+
+```
+START ──▶ extract_requirements ──────────────────────▶ generate_flashcards ──┐
+  │                    │                                                      │
+  └──▶ research ──▶ build_index ──▶ write_brief ─────────────────────────────┤
+      (agent +     (chunk +            │                                      ├──▶ assemble ──▶ END
+       MCP tools)   embed)             ▼                                      │
+                             generate_questions ──▶ check_coverage ──done──▶ coverage_done
+                                                      │      ▲
+                                            gaps left ▼      │
+                                                   close_gaps ┘
+```
+
+- **Parallel fan-out.** Requirement extraction (JD only) and company research
+  (network-bound) start together. `generate_questions` waits on both;
+  `assemble` waits on the brief, the flashcards and the coverage loop.
+- **Coverage loop as a conditional edge.** `check_coverage` is plain code: a
+  requirement with no covering question is a gap. The router sends gaps to
+  `close_gaps`, which regenerates questions for exactly those requirements,
+  then loops back. It stops when everything is covered, after 3 extra passes,
+  or when a pass produces nothing new. Anything still uncovered is reported in
+  `coverage` and `warnings`, never hidden.
+- **Hiring process changes the output.** If retrieved hiring-page or
+  discussion passages mention a system-design round, a dedicated
+  system-design pass runs over the must-have technical requirements.
+- **Observable.** Every node records its duration and key facts (tool calls,
+  chunks indexed, coverage per pass). `GET /api/kits/{id}/trace` returns it.
+
+## Research agent and MCP
+
+`agents/research.py` is a LangGraph subgraph: `agent ⇄ tools → ensure_coverage`.
+The model (Groq, tool calling) decides which tools to call. The tools come
+from Trao's own MCP server, `trao-research` (`app/mcp_server.py`):
+
+| Tool | What it does |
+|---|---|
+| `crawl_company_site(url)` | Same-origin BFS crawl, keyword-ranked link discovery, robots.txt respected, ≤ 12 pages |
+| `search_interview_discussion(company)` | Tavily search for public write-ups of the interview process |
+| `fetch_page(url)` | One page, through the same SSRF-guarded fetcher |
+
+The server runs two ways: **streamable HTTP**, mounted in the API at
+`/api/mcp/` behind a bearer token (`MCP_TOKEN`), which is what the deployed
+graph uses; and **stdio** (`python -m app.mcp_server`), which the batch CLI
+spawns. Any other MCP client can use the same tools.
+
+Guardrails around the agent:
+
+- **Tool policy before every call.** Crawls and fetches are limited to the
+  company's own origin, so instructions injected into a crawled page can't
+  steer the agent to other hosts or internal addresses. Each tool also has a
+  per-run budget. Rejected calls are logged and returned to the model as
+  observations.
+- **Compact observations.** Full tool output goes into the RAG corpus; the
+  model only sees a summary (URLs, titles, short previews). Twelve raw pages
+  would blow Groq's per-minute token budget on the first turn.
+- **Off-topic search results are dropped.** Results that don't mention the
+  company are discarded, since search engines pad thin results with
+  near-misses.
+- **Deterministic floor.** `ensure_coverage` runs the crawl and the search if
+  the agent skipped them, so a kit never depends on the model remembering.
+- **Transport failure.** If the MCP connection breaks mid-run, research is
+  redone with the same tool functions in-process and a warning is recorded.
+
+## RAG
+
+1. **Corpus.** Crawled pages (tagged `company_page` / `hiring_page`), Tavily
+   results (`discussion`) and Tavily's answer (`search_answer`).
+2. **Chunking.** `RecursiveCharacterTextSplitter` (900 chars, 120 overlap), each
+   chunk prefixed with its page title. At most 8 chunks per source and 64 per
+   kit, with hiring and discussion material first. The cap is sized to the
+   Gemini free tier (≈100 embedded texts/minute) so query embeddings still fit.
+3. **Embeddings.** `gemini-embedding-001` at 768 dimensions, task-typed
+   (`RETRIEVAL_DOCUMENT` / `RETRIEVAL_QUERY`) and L2-normalised. 429s wait for
+   the server's `retryDelay`, and query embeddings are cached. Without a key,
+   a feature-hashing embedder keeps the pipeline working lexically.
+4. **Vector store.** `rag/store.py` implements LangChain's `VectorStore`
+   interface: exact cosine k-NN with one matrix-vector product, plus metadata
+   filters. A kit has at most 64 chunks, so exact search is faster and simpler
+   than an ANN index; Atlas Vector Search or pgvector could replace it
+   without touching the graph. Chunks and their vectors are persisted per kit
+   in the `kit_chunks` collection.
+5. **Retrieval per node.** The brief retrieves "what the company does /
+   culture / hiring" passages. Each question category retrieves passages for
+   its own requirements plus hiring-process passages, filtered by kind.
+   Prompts get numbered passages with source URLs, inside an untrusted-content
+   fence, within a character budget.
+6. **Reuse.** Regenerating the brief or a question category retrieves from the
+   stored index, so there is no re-crawling or re-embedding.
+   `POST /api/kits/{id}/search` exposes the index directly.
 
 ## Repository layout
 
 ```
 apps/
-  api/   Express backend, the research+generation pipeline, and the batch CLI
-  web/   Next.js frontend
+  api-py/   FastAPI backend, LangGraph pipeline, MCP server, batch CLI, tests
+    app/
+      agents/       research agent (LangGraph subgraph)
+      pipeline/     kit graph, retrieval queries, single-section regeneration
+      rag/          embeddings, vector store, chunking, Mongo persistence
+      research/     tool implementations + MCP client wiring
+      mcp_server.py MCP server (stdio / streamable HTTP)
+      llm/          structured-output chains and prompts
+      retrieval/    crawler, page cleaner, Tavily search
+      security/     SSRF guard, safe fetch, robots.txt
+      scheduling/   coverage check, day allocator
+      schema/       kit contract and API models
+      routes/, auth/, state/, cli/
+    tests/
+  web/      Next.js frontend
 ```
 
-## Setup — local
+## Setup: local
 
-1. `npm install` from the repo root (installs both workspaces).
-2. Copy `apps/api/.env.example` to `apps/api/.env` and fill in:
-   - `GROQ_API_KEY` — from [console.groq.com](https://console.groq.com)
-   - `TAVILY_API_KEY` — from [tavily.com](https://tavily.com)
-   - `MONGODB_URI` — a local `mongod`, or a free MongoDB Atlas M0 cluster
-   - `JWT_SECRET` — any long random string
-3. Copy `apps/web/.env.example` to `apps/web/.env.local` (defaults already
-   point at `http://localhost:4000`).
-4. Run the backend: `npm run dev:api` (listens on port 4000).
-5. Run the frontend: `npm run dev:web` (listens on port 3000).
-6. API docs are served by the backend itself at `http://localhost:4000/api/docs/`
-   (Swagger UI) and `http://localhost:4000/api/docs.json` (raw OpenAPI spec) —
-   no separate setup needed.
+1. Backend (Python 3.12):
+   ```
+   cd apps/api-py
+   python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+   pip install -r requirements-dev.txt
+   cp .env.example .env    # then fill in the keys below
+   uvicorn app.main:app --reload --port 4000
+   ```
+2. Frontend:
+   ```
+   cd apps/web && npm install
+   cp .env.example .env.local   # points at http://localhost:4000
+   npm run dev
+   ```
+3. API docs are served by the backend at `http://localhost:4000/api/docs`.
 
-## Setup — deployed
-
-Both apps run on a single Ubuntu VM behind nginx, rather than split across
-Vercel/Render — simpler to operate for a box that already had no domain name,
-just a bare IP with one open port.
-
-- **nginx** listens on `:8080` and reverse-proxies by path: `/api/*` to the
-  Express API on `127.0.0.1:4000`, everything else to the Next.js app on
-  `127.0.0.1:3000`. This keeps frontend and backend same-origin, so the
-  session cookie works over plain HTTP without `SameSite=None`/`Secure`
-  (there's no TLS cert for a bare IP without a domain).
-- **Backend**: `apps/api`, run as a systemd service (`node src/index.js`, no
-  build step needed since it's plain JS). Env vars: `GROQ_API_KEY`,
-  `TAVILY_API_KEY`, `MONGODB_URI`, `JWT_SECRET`, `CORS_ORIGIN`, `NODE_ENV`.
-- **Frontend**: `apps/web`, built once (`npm run build`) then run as a
-  systemd service (`next start -p 3000 -H 127.0.0.1`). `NEXT_PUBLIC_API_URL`
-  is baked in at build time, so it must be set before building.
-- **Database**: MongoDB Community Edition installed natively on the same VM
-  (`mongod`, systemd-managed) rather than Atlas, since the box had no
-  existing database and this avoids an external dependency.
-- Both `trao-api` and `trao-web` are `systemctl enable`d, so they come back
-  automatically on reboot.
-
-`NODE_ENV=production` matters beyond convention here: it switches the
-session cookie to `SameSite=None; Secure`, which is required once the
-frontend and backend are on different origins, and it makes the SSRF guard
-in `security/urlValidation.js` reject private/loopback addresses (see
-Security below).
-
-## Environment variables
-
-Each app has its own `.env.example` documenting exactly what it needs —
-`apps/api/.env.example` and `apps/web/.env.example`. Copy each to `.env`
-(`.env.local` for the web app) and fill in the values.
-
-**`apps/api/.env`**
+## Environment variables (`apps/api-py/.env`)
 
 | Variable | Purpose |
 |---|---|
-| `GROQ_API_KEY` | Groq key for the LLM calls |
-| `GROQ_MODEL` | Groq model id (defaults to `openai/gpt-oss-120b`) |
-| `TAVILY_API_KEY` | Tavily key for public interview-discussion search |
-| `MONGODB_URI` | MongoDB connection string (local `mongod` or Atlas) |
-| `JWT_SECRET` | Signs session JWTs — any long random string |
-| `PORT` | Port the Express API listens on |
-| `CORS_ORIGIN` | Origin allowed to make credentialed requests (the frontend URL) |
-| `NODE_ENV` | `development`/`production` — see note below |
+| `GROQ_API_KEY` / `GROQ_MODEL` | LLM calls (default model `openai/gpt-oss-120b`) |
+| `TAVILY_API_KEY` | Public interview-discussion search |
+| `GEMINI_API_KEY` / `GEMINI_EMBEDDING_MODEL` | Embeddings for the RAG index; without a key, lexical fallback |
+| `RAG_MAX_CHUNKS` | Corpus cap per kit (default 64) |
+| `MCP_TOKEN` | Enables the MCP endpoint at `/api/mcp/` and authenticates calls to it |
+| `MCP_SERVER_URL` | Where the graph reaches the MCP server over HTTP; without it (or a token) it spawns the stdio server |
+| `MONGODB_URI` | MongoDB connection string |
+| `JWT_SECRET` | Signs session JWTs |
+| `PORT`, `CORS_ORIGIN` | Listen port; frontend origin allowed to send credentials |
+| `APP_ENV` | `production` makes the session cookie `SameSite=None; Secure` |
 
-**`apps/web/.env.local`**
+`apps/web/.env.local` needs only `NEXT_PUBLIC_API_URL`, baked in at build time.
 
-| Variable | Purpose |
-|---|---|
-| `NEXT_PUBLIC_API_URL` | Base URL of the Express API, baked in at build time |
-
-## Batch entry point (Section 9)
-
-From a clean clone, after `npm install`:
+## Tests
 
 ```
-npm run evaluate -- --input <cases.json> --output <kits.json>
+cd apps/api-py
+pytest                                                      # unit, graph, agent, RAG, MCP
+TEST_MONGODB_URI=mongodb://127.0.0.1:27017/trao-pytest pytest   # + every HTTP route
 ```
 
-This runs from the repo root and forwards through to
-`apps/api/src/cli/evaluate.js`, which calls the exact same
-`generateKit()` pipeline the web app uses — not a parallel implementation.
-Credentials are read from `apps/api/.env` (documented in
-`apps/api/.env.example`); no other setup is needed.
+The graph and agent tests replace the LLM with scripted fakes, so they
+exercise the real control flow: parallel branches, the coverage loop
+(including giving up), tool-policy rejections, the deterministic fallback and
+MCP transport failure. The route tests run every endpoint against a
+throwaway database, which is dropped afterwards.
 
-The CLI deliberately allows private/loopback company URLs (the Appendix B
-fixtures are served from `http://localhost:<port>/...`) — this is a
-trusted, offline evaluation harness, not the public API, so that specific
-SSRF guard is relaxed only for this entry point (see
-`allowPrivateNetworks` in `generateKit`).
-
-Verified locally: ran the command against a small local fixture site
-(`http://127.0.0.1:8099`) serving a homepage + a `/careers` page describing
-a take-home → system-design → behavioural interview loop, plus a couple of
-404s and no `robots.txt`. The crawler found the hiring page purely by
-keyword-ranking discovered links (no hardcoded `/careers` path), recorded
-the 404s as skipped sources rather than failing the run, and the mention of
-"system design round" is what triggers the pipeline's dedicated
-system-design question pass (see Sequencing below).
-
-## Architecture
+## Batch entry point
 
 ```
-apps/web  ── fetch (credentials: include) ──►  apps/api
-                                                    │
-                                     Express routes (auth, kits)
-                                                    │
-                                        pipeline/orchestrator.js
-                              (the single source of truth for kit generation,
-                               used by both the API routes and the batch CLI)
-                                                    │
-                    ┌───────────────┬───────────────┼───────────────┐
-                    │               │               │               │
-              retrieval/*      llm/prompts/*   scheduling/*      schema/*
-           (crawler, robots,   (LangChain,     (deterministic    (zod, the
-            fetch, search)      per-step        day allocator     Appendix A
-                                 prompts)        + coverage        contract)
-                                                  checker)
+cd apps/api-py
+python -m app.cli.evaluate --input cases.json --output kits.json
 ```
 
-- **`retrieval/`** — `crawler.js` (BFS crawl, keyword-ranked link
-  discovery), `pageCleaner.js` (HTML → text via cheerio), `publicDiscussion.js`
-  (Tavily), backed by `security/fetchSafe.js` and `security/robots.js`.
-- **`llm/`** — a retry-wrapped LangChain chain factory (`client.js`) and one
-  prompt module per pipeline step, each with distinct system instructions.
-- **`scheduling/`** — `coverage.js` and `scheduler.js`: pure functions, no
-  LLM calls, unit-tested directly.
-- **`schema/kitSchema.js`** — the Appendix A contract as a zod schema, plus
-  cross-reference validation (dangling `question_ids`, unknown
-  `requirement_ids`, duplicate ids, `schedule.days.length !==
-  days_available`).
-- **`pipeline/orchestrator.js`** — a LangChain `RunnableSequence` over all of the above; see below.
-- **`state/kitState.js`** — the generated/edited/pinned model (see Builder
-  state below).
+Runs the same graph per case and writes one result per case; a failure is
+classified (`COMPANY_URL_INVALID`, `LLM_RATE_LIMITED`, `LLM_INVALID_JSON`, …)
+and recorded instead of stopping the run. The CLI allows private/loopback
+company URLs so it can run against local fixture sites; it uses its own stdio
+MCP server for that, because the public HTTP MCP server always blocks private
+networks.
 
-## Retrieval approach and sources used
+## Deployment
 
-Given only a company URL, the pipeline:
-
-1. Crawls same-origin from the homepage, breadth-first, up to 12 pages.
-2. Every discovered link is scored against two keyword lists (hiring-page
-   terms like "careers", "handbook", "engineering-blog", "interview"; and
-   about-page terms like "about", "mission", "team") — the top-scoring
-   unvisited links are queued next. No path is ever hardcoded, per the
-   brief's explicit requirement.
-3. `robots.txt` is fetched once per host and consulted before every
-   request; a disallowed URL is skipped and recorded, not treated as fatal.
-   A missing/unreachable `robots.txt` is treated as "allow" (the
-   conventional default).
-4. Each fetch goes through `security/fetchSafe.js`: SSRF-checked URL,
-   `http(s)`-only, restricted content-types, a 2MB cap, and a 10s timeout.
-   Requests are spaced ~350ms apart.
-5. Independently, `publicDiscussion.js` queries Tavily for
-   `"<company> interview process questions experience"` — this covers
-   Glassdoor/Blind/Reddit-style public discussion that a same-origin crawl
-   would never reach.
-6. Every unreachable/disallowed/oversized page is recorded in `warnings`
-   and in the CLI's per-case `error`, never silently dropped and never
-   treated as fatal for the whole run.
-
-## Sequencing (Section 3 & 4)
-
-`pipeline/orchestrator.js` runs these steps in order, each depending on the
-previous step's actual output:
-
-1. **Extract requirements** from the pasted JD (no retrieval needed —
-   pasted text is already text).
-2. **Crawl the company site** (needs step 1's company context only
-   incidentally; runs against the given URL).
-3. **Search public discussion** of the interview process, independently.
-4. **Generate the company brief** — this call is given both the crawled
-   about/hiring text *and* the public-discussion summary, so it only runs
-   after both retrieval steps.
-5. **Generate questions**, grouped by requirement *kind* (technical /
-   behavioural / domain), one LLM call per kind with category-specific
-   instructions — a "5+ years React" requirement and a "mentors juniors"
-   requirement never share a prompt. If the hiring-process text mentions
-   "system design", a dedicated system-design pass runs over the must-have
-   technical requirements — this is the concrete case from the brief where
-   what was found about the hiring process changes what gets generated.
-6. **Coverage check** (deterministic — `scheduling/coverage.js`, no model
-   call): any requirement with zero covering questions is a gap.
-7. **Close gaps**: regenerate questions scoped to only the gap
-   requirements, then re-check. Capped at 3 passes total — in practice a
-   thin JD converges in 1, and 3 is enough headroom for a model that
-   occasionally drops a `requirement_ids` reference without looping
-   forever on a JD that has no more to give. Any requirements still
-   uncovered after 3 passes are reported honestly in `coverage` and in the
-   kit's `warnings` rather than papered over.
-8. **Flashcards**, generated from the same requirement set.
-9. **Schedule allocation** (deterministic — `scheduling/scheduler.js`, no
-   model call): arithmetic day-bucketing, described below.
-10. **Structural validation** (`schema/kitSchema.js`) before the kit is
-    ever returned or saved — an invalid kit is a thrown error, not a
-    silently-broken save.
-
-## Schedule allocation
-
-Every question gets a priority score (`difficulty × 10`, `+50` if it covers
-a must-have requirement, `+5` for system-design). Questions are sorted by
-that score, then split into `daysAvailable` contiguous chunks — day 1 gets
-the highest-scoring chunk, so harder/must-have material lands earlier, not
-the night before. If there are more days than questions, the extra trailing
-days get an empty "Review and consolidation" slot rather than being
-dropped, so `schedule.days.length` always equals `days_available` exactly
-(1-day and 60-day requests both handled — see `tests/scheduler.test.js`).
-Minutes are computed from a difficulty→minutes table and are always
-integers, per the brief's "no floats" rule.
+One Ubuntu VM behind nginx (`deploy/nginx.conf`): `:8080` proxies `/api/*`
+to Uvicorn on `127.0.0.1:4000` and everything else to Next.js on
+`127.0.0.1:3000`, which keeps frontend and API same-origin. The API runs as
+the systemd unit in `deploy/trao-api-py.service`; MongoDB runs natively on
+the same box. If the API restarts mid-generation, those kits are marked
+`GENERATION_INTERRUPTED` on startup instead of staying "generating" forever.
 
 ## Builder: generated / edited / pinned state
 
-This is the state problem the brief calls out as the hardest one, so it's
-worth spelling out precisely. Each kit document stores a `meta` object as a
-**sibling** of the Appendix A `kit` object (never inside it, so the
-Appendix A structure itself is never polluted with extra fields):
+Each kit stores a `meta` object next to the `kit` (never inside it, so the kit
+contract stays clean):
 
-```js
-{
-  company_brief: { state: "generated" | "edited" },
-  schedule:       { state: "generated" | "edited" },
-  questions:      { [questionId]: "generated" | "edited" | "pinned" },
-  flashcards:     { [flashcardId]: "generated" | "edited" | "pinned" },
-}
+```
+company_brief: { state: generated | edited }
+schedule:      { state: generated | edited }
+questions:     { [id]: generated | edited | pinned }
+flashcards:    { [id]: generated | edited | pinned }
 ```
 
-- Editing a question/flashcard inline marks it `edited`.
-- A hand-added question/flashcard starts `pinned` (nothing should ever
-  silently overwrite something the user typed from scratch).
-- The user can also explicitly `pin` a still-`generated` item they like
-  without editing its text.
-- **Regenerating one question category** (`POST /kits/:id/regenerate`)
-  only replaces items in that category whose state is still `generated`.
-  Anything `edited` or `pinned` survives untouched — this is exactly the
-  brief's requirement that "a question the user wrote or edited by hand
-  must survive a regeneration of its category." The requirements that
-  category is responsible for are recomputed first (anything of that
-  kind, plus anything only covered by a question about to be replaced), so
-  coverage is regenerated correctly even though some old questions stick
-  around.
-- **Company brief and schedule** are single blobs, not collections, so
-  "regenerate" replaces them wholesale — but the UI shows a warning first
-  if the section had been hand-edited, so a wholesale overwrite is always
-  the user's explicit choice, never a surprise.
-- Deleting/editing a question also prunes any now-dangling
-  `schedule.question_ids` reference and recomputes that day's minutes from
-  the remaining questions, so the schedule never points at a question that
-  no longer exists, whether or not the schedule itself has been
-  hand-edited.
-- Regenerating a category rebuilds the schedule automatically only if the
-  schedule hasn't been hand-edited; if it has, the category regenerate
-  still prunes/recalculates minutes but leaves the user's day layout in
-  place, rather than discarding it.
+- Editing an item marks it `edited`; hand-added items start `pinned`; a
+  generated item can be pinned without editing.
+- Regenerating a question category replaces only that category's `generated`
+  items. Edited and pinned questions survive. The requirements the category is
+  responsible for are recomputed first (its own kind, plus anything only
+  covered by a question about to be replaced).
+- The brief and schedule are single blobs and are regenerated wholesale; the
+  UI warns first if they were hand-edited.
+- Deleting or editing a question prunes dangling schedule references and
+  recomputes that day's minutes. A category regeneration rebuilds the schedule
+  only if the schedule wasn't hand-edited.
 
-## Practice mode ordering
+## Schedule allocation
 
-`GET /kits/:id/practice/next` sorts flashcards by last recorded confidence
-ascending, with never-seen cards treated as confidence 0 (i.e. sorted
-first). This was chosen over a full spaced-repetition interval scheduler
-(SM-2 etc.) because the assessment's practice sessions are short and
-interview-prep-specific — a candidate a few days out cares about "what am I
-worst at right now", not a multi-week review interval that a real SRS
-optimizes for. It's a defensible, easily-testable default; a fuller
-interval-based scheduler is a natural extension (see Limitations).
+Each question gets a priority score (`difficulty × 10`, `+50` per must-have
+requirement it covers, `+5` for system design). Questions are sorted by score
+and split into `days_available` contiguous chunks, so day 1 carries the
+hardest material. Extra days become "Review and consolidation" slots, so
+`schedule.days` always has exactly `days_available` entries. Minutes come
+from a difficulty table and are always integers.
 
-## Edge cases (Section 10)
+## Practice mode
+
+`GET /api/kits/{id}/practice/next` orders flashcards by last recorded
+confidence, ascending, with never-seen cards first. That fits short,
+interview-focused sessions better than a multi-week spaced-repetition
+schedule.
+
+## Edge cases
 
 | Case | Handling |
 |---|---|
-| Invalid/404/timeout company URL | `security/urlValidation.js` + `fetchSafe.js` reject/report it; recorded as a warning, generation still proceeds with an honest, thin brief |
-| No hiring page found | `crawlCompanySite` returns `hiringPageUrl: undefined`; a warning is added; the brief says so rather than inventing a process |
-| Two-line JD | `extractRequirements` is instructed to extract only what's explicit; a short requirement list is a valid, expected output, flagged via a warning when very short |
-| No public discussion found | `searchPublicDiscussion` returns `found: false`; brief and questions proceed without it, again flagged |
-| Invalid/incomplete model JSON | Output is schema-enforced; a rejected response is retried, then raises `LlmInvalidJsonError`; the batch CLI classifies this as `LLM_INVALID_JSON` and records the case as `failed` rather than crashing the run |
-| Rate limit / transient provider failure | `util/retry.js` — exponential backoff with jitter, 5 retries on the LLM client, 2 on search |
-| Duplicate submission (same JD + company) | `Kit.makeDedupeKey` + a lookup before creating — a second identical submission returns the existing in-flight/ready kit instead of starting a duplicate generation |
-| 1-day / 60-day schedule | `buildSchedule` always emits exactly `daysAvailable` days (see tests) |
+| Invalid / private / unreachable company URL | SSRF guard rejects it; warning recorded; generation continues from the JD and search |
+| No hiring page found | Warning; the brief says so instead of inventing a process |
+| Two-line JD | Extraction keeps only what's explicit; flagged when very short |
+| No public discussion | Warning; generation continues |
+| Malformed model output | Groq strict JSON-schema decoding; parse failures are retried, then fail that kit or CLI case cleanly |
+| Rate limits | Groq: wait for `retry-after`, then exponential backoff. Gemini: wait for `retryDelay`. Corpus capped to fit free tiers |
+| MCP transport failure | Research redone in-process, warning recorded |
+| Duplicate submission | Same user + JD + URL returns the existing in-flight/ready kit |
+| Server restart mid-generation | Kit marked `GENERATION_INTERRUPTED` on startup |
+| 1-day / 90-day schedule | Always exactly `days_available` days |
 
-**Rate limits, in detail.** Free-tier providers throttle tokens-per-minute,
-not just requests-per-minute, so a single content-heavy call can trip the
-limit even with few requests — a pipeline that dies on the first 429 is the
-most common way to lose points here. The chain wrapper in `llm/client.js`
-classifies a `429` as `RATE_LIMITED` and a `503`/overloaded error as
-`MODEL_OVERLOADED`, and retries those (and rejected JSON) through
-`withRetry`: up to 5 times, waiting for Groq's `retry-after` period plus an
-exponential backoff (4s, 8s, 16s, ...). Crawled text is also clipped to 6,000
-characters per section so no single request exceeds the per-minute budget.
-Other errors are not retried. If all retries are exhausted, the error
-propagates up and that one case is recorded as `failed` — in the batch CLI
-per Appendix B, or as a generation failure in the app — rather than the whole run/request
-crashing.
+## Security
 
-## Security (Section 11)
-
-- `security/urlValidation.js`: rejects non-`http(s)` schemes always;
-  resolves hostnames via DNS and rejects private/loopback/link-local
-  ranges **unless** `allowPrivateNetworks` is explicitly set (only true for
-  the batch CLI, per Appendix B's local-fixture requirement — the public
-  API server never sets it).
-- `security/fetchSafe.js`: content-type allowlist, 2MB body cap enforced
-  even if `Content-Length` is absent/wrong, 10s timeout.
-- `security/robots.js`: robots.txt is fetched and honored per host.
-- **Prompt injection**: every prompt that includes fetched-page or
-  pasted-JD text wraps it via `llm/client.js#wrapUntrustedContent`, which
-  fences it and explicitly instructs the model to treat it as data, never
-  as instructions — both the system prompt and the fence reiterate this,
-  since a scraped page or a pasted JD is attacker-controllable text the
-  pipeline did not author.
+- **SSRF**: `security/url_validation.py` allows only http(s) and resolves
+  hostnames, rejecting private, loopback, link-local, reserved and
+  IPv4-mapped addresses. `security/fetch_safe.py` re-validates **every
+  redirect hop**, so a public page can't bounce the crawler onto an internal
+  address. It also enforces a content-type allowlist, a 2 MB cap and a 10 s
+  timeout.
+- **robots.txt** is fetched and honoured per host.
+- **Prompt injection**: all external text (JD, pages, search results,
+  retrieved passages) is fenced as untrusted data. The research agent's tool
+  policy also limits what injected text could make it do.
+- **MCP endpoint**: disabled unless `MCP_TOKEN` is set; bearer token compared
+  in constant time.
 
 ## Known limitations
 
-- No spaced-repetition interval scheduler for practice mode (see above) —
-  confidence-weighted ordering only.
-- The optional creative feature (Section "Creativity Requirement") was not
-  built, to keep the timebox on the required scope — the coverage/gap
-  loop, the builder's state model, and the batch CLI's robustness got the
-  time instead, since those carry the automated + most of the human-review
-  weight.
-- Company-name extraction is a simple heuristic (hostname label,
-  capitalized) rather than a page-derived name; good enough for the brief
-  and prep-kit content, not a general-purpose entity extractor.
-- Schedule regeneration after editing a question category only rebuilds
-  automatically if the schedule itself hasn't been hand-edited; this is a
-  deliberate trade-off documented above, not an oversight.
+- The VM is small and shared, so generation time varies with CPU steal
+  (roughly 30–110 s per kit).
+- The per-kit vector store is exact search over at most 64 chunks: right for
+  this scale, not for a shared corpus.
+- Company names come from the hostname, not from page content.
+- Practice mode is confidence-ordered, not a spaced-repetition scheduler.
